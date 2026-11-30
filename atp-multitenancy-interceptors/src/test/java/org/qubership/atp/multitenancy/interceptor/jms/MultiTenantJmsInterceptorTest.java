@@ -19,6 +19,8 @@ package org.qubership.atp.multitenancy.interceptor.jms;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.activemq.junit.EmbeddedActiveMQBroker;
 import org.junit.jupiter.api.AfterAll;
@@ -29,6 +31,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 import org.qubership.atp.multitenancy.core.header.CustomHeader;
 import org.qubership.atp.multitenancy.interceptor.jms.config.QueueMessageListener;
 import org.qubership.atp.multitenancy.interceptor.jms.config.TestConfiguration;
@@ -46,6 +49,11 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 @ContextConfiguration(classes = {TestConfiguration.class, QueueMessageListener.class, TopicMessageListener.class})
 public class MultiTenantJmsInterceptorTest {
+
+    /**
+     * Longest wait, in seconds, for a listener method to return.
+     */
+    private static final long LISTENER_TIMEOUT_SECONDS = 5;
 
     /**
      * Embedded ActiveMq broker.
@@ -111,10 +119,11 @@ public class MultiTenantJmsInterceptorTest {
     public void testInitDefaultJmsListenerContainerFactoryShouldReturnEqualTenantIdFromTenantContextAndXProjectIdHeaderWhenJmsMessageReceived() throws Exception {
         Map<String, Object> prop = new HashMap<>();
         prop.put(CustomHeader.X_PROJECT_ID, TestConstant.TEST_TENANT_ID);
+        CountDownLatch processed = new CountDownLatch(1);
+        Mockito.doAnswer(countDownAfterRealMethod(processed))
+                .when(queueMessageListenerSpy).queueJmsListenerMethod(Mockito.any());
         embeddedBroker.pushMessageWithProperties(TestConstant.QUEUE_NAME, TestConstant.MESSAGE_TEXT, prop);
-        Assertions.assertEquals(1, embeddedBroker.getMessageCount(TestConstant.QUEUE_NAME)); // check that message in queue
-        Thread.sleep(100); //wait for consumer receive message
-        Assertions.assertEquals(0, embeddedBroker.getMessageCount(TestConstant.QUEUE_NAME)); // check that message consumed
+        assertListenerReturned(processed);
         if (!exceptionHolder.isEmpty()) {
             fail();
         }
@@ -129,8 +138,11 @@ public class MultiTenantJmsInterceptorTest {
     public void testInitDefaultJmsListenerContainerFactoryTopicShouldReturnEqualTenantIdFromTenantContextAndXProjectIdHeaderWhenJmsMessageReceived() throws Exception {
         Map<String, Object> prop = new HashMap<>();
         prop.put(CustomHeader.X_PROJECT_ID, TestConstant.TEST_TENANT_ID);
+        CountDownLatch processed = new CountDownLatch(1);
+        Mockito.doAnswer(countDownAfterRealMethod(processed))
+                .when(topicMessageListenerSpy).topicJmsListenerMethod(Mockito.any());
         embeddedBroker.pushMessageWithProperties(TestConstant.TOPIC_NAME_WITH_DESTINATION_TYPE, TestConstant.MESSAGE_TEXT, prop);
-        Thread.sleep(100); //wait for consumer receive message
+        assertListenerReturned(processed);
         if (!exceptionHolder.isEmpty()) {
             fail();
         }
@@ -174,17 +186,38 @@ public class MultiTenantJmsInterceptorTest {
      * Test that X_PROJECT_ID header should be set properly for a message sent at default tenant.
      */
     @Test
-    public void testReceiveMessageByJmsRequestInterceptorShouldAddExceptionIntoExceptionHolderIfGetTenantInfoIsDefaultAfterXProjectIdWasSentAsNull() {
+    public void testReceiveMessageByJmsRequestInterceptorShouldAddExceptionIntoExceptionHolderIfGetTenantInfoIsDefaultAfterXProjectIdWasSentAsNull()
+            throws InterruptedException {
         Map<String, Object> prop = new HashMap<>();
         prop.put(CustomHeader.X_PROJECT_ID, null);
+        CountDownLatch processed = new CountDownLatch(1);
+        Mockito.doAnswer(countDownAfterRealMethod(processed))
+                .when(topicMessageListenerSpy).topicJmsListenerMethod(Mockito.any());
         topicJmsTemplate.convertAndSend(TestConstant.TOPIC_NAME, TestConstant.MESSAGE_TEXT, prop);
-        ArgumentCaptor<TextMessage> messageCaptor = ArgumentCaptor.forClass(TextMessage.class);
-        Mockito.verify(topicMessageListenerSpy, Mockito.timeout(300))
-                .topicJmsListenerMethod(messageCaptor.capture());
+        assertListenerReturned(processed);
 
         // Exception is expected in the holder:
         //  java.lang.RuntimeException: TenantContext contains not correct tenantId
         Assertions.assertFalse(exceptionHolder.isEmpty());
+    }
+
+    /**
+     * Returns an answer that calls the spied method and then counts down {@code latch}.
+     *
+     * <p>{@code Mockito.verify} is not a substitute: a spy records an invocation before the real method runs,
+     * so verification can pass while the listener is still working.</p>
+     */
+    private static Answer<Object> countDownAfterRealMethod(final CountDownLatch latch) {
+        return invocation -> {
+            Object result = invocation.callRealMethod();
+            latch.countDown();
+            return result;
+        };
+    }
+
+    private static void assertListenerReturned(final CountDownLatch processed) throws InterruptedException {
+        Assertions.assertTrue(processed.await(LISTENER_TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                "The JMS listener method did not return in time");
     }
 
     private void fail() {
